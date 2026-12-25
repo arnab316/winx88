@@ -972,7 +972,8 @@ export class WalletService {
   //     2. Gateway exists + active
   //     3. No pending bets (game settlement guard)
   //     4. No active turnover requirements
-  //     5. Sufficient balance
+  //     5. No other withdrawal still PENDING
+  //     6. Sufficient balance
   //   Then locks the requested amount and creates withdrawal row.
   // ═════════════════════════════════════════════════════════════
   async requestWithdrawal(dto: WithdrawalRequestDto) {
@@ -1090,6 +1091,24 @@ export class WalletService {
       await this.turnoverService.ensureNoActiveReqs(qr, dto.userId);
 
       const wallet = await this.getWalletForUpdate(qr, dto.userId);
+
+      // One open withdrawal request at a time (same rule as deposits).
+      // Checked AFTER the wallet row lock so two simultaneous requests
+      // cannot both pass: the second waits, then sees the first's row.
+      const open = await qr.query(
+        `SELECT withdrawal_code, amount
+           FROM withdrawals
+          WHERE user_id = $1 AND status = 'PENDING'
+          ORDER BY requested_at ASC
+          LIMIT 1`,
+        [dto.userId],
+      );
+      if (open.length)
+        throw new BadRequestException(
+          `You already have a withdrawal awaiting approval (${open[0].withdrawal_code}, ` +
+            `${open[0].amount}). Please wait for it to be reviewed before sending another.`,
+        );
+
       const bal = parseFloat(wallet.balance);
       const bon = parseFloat(wallet.bonus_balance);
       const lck = parseFloat(wallet.locked_balance);

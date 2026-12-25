@@ -648,6 +648,22 @@ async register(dto: any, originHeader?: string) {
 
     this.logger.log(`Phone verified: ${phone_number}`);
 
+    // A free reward gated on "verify your mobile" becomes winnable exactly
+    // here. The signup award already ran at registration and could not pass
+    // this gate, because the player had not verified anything yet.
+    //
+    // Matched by phone number rather than a userId because this endpoint
+    // verifies a number, not a session — several accounts can share one in
+    // the data even if the promotion's own uniqueness check then refuses
+    // them, which is a decision for the engine and not for this call site.
+    const owners = await this.dataSource.query(
+      `SELECT DISTINCT user_id FROM user_phone_numbers WHERE phone_number = $1`,
+      [phone_number],
+    );
+    for (const o of owners) {
+      await this.promotionEngine.tryAwardOnVerification(Number(o.user_id), 'PHONE');
+    }
+
     return { message: 'Phone number verified successfully', phoneVerified: true };
   }
 

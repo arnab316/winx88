@@ -11,6 +11,7 @@ import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client
 import { randomUUID } from 'crypto';
 import { extname } from 'path';
 import { PLAYER_KYC_SCOPE_SQL } from '../common/kyc-scope';
+import { PromotionEngineService } from '../promotion/promotion-engine.service';
 
 @Injectable()
 export class VerificationService {
@@ -18,7 +19,10 @@ export class VerificationService {
   private readonly bucket: string;
   private readonly region: string;
 
-  constructor(private dataSource: DataSource) {
+  constructor(
+    private dataSource: DataSource,
+    private promotionEngine: PromotionEngineService,
+  ) {
     this.bucket = process.env.AWS_BUCKET_NAME!;
     this.region = process.env.AWS_REGION!;
 
@@ -481,6 +485,15 @@ async reviewVerification(
     [action === 'APPROVE', rows[0].user_id],
   );
  
+  // An approved profile can be the thing that makes a free reward winnable.
+  // Only on APPROVE: a rejection changes nothing the player can claim on.
+  if (action === 'APPROVE') {
+    await this.promotionEngine.tryAwardOnVerification(
+      Number(rows[0].user_id),
+      'PROFILE',
+    );
+  }
+
   return {
     message: `Verification ${action === 'APPROVE' ? 'approved' : 'rejected'} successfully`,
     data: result[0],
@@ -511,4 +524,4 @@ async reviewVerification(
 
 
   
-}
+}

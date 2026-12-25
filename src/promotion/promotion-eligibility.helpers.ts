@@ -76,17 +76,37 @@ export function assertApplyAmountMin(promotion: any, ctx: ApplyContext): void {
 }
 
 // ─── Verification gates ─────────────────────────────────────────
-export async function assertVerification(
+//
+// The enabled toggles are CANDIDATES, not requirements, and `verify_count`
+// says how many of them a player needs. With mobile, email and profile all
+// switched on and a count of 1, verifying any one of them qualifies.
+//
+// verify_count NULL means "all of them", which is how this behaved before
+// the column existed — so every promotion written before it keeps its rule.
+//
+// Returns the detail rather than only throwing, because an admin asking
+// "why did this player not get the bonus?" needs to see which checks passed,
+// not just that the gate failed.
+export interface VerificationState {
+  required: number;
+  satisfied: number;
+  checks: Array<{ name: string; enabled: boolean; passed: boolean }>;
+}
+
+export async function evaluateVerification(
   qr: QueryRunner,
   userId: number,
   promotion: any,
-): Promise<void> {
-  if (
-    !promotion.require_email_verified &&
-    !promotion.require_phone_verified &&
-    !promotion.require_profile_verified
-  ) {
-    return;
+): Promise<VerificationState> {
+  const enabled = [
+    { name: 'email', on: !!promotion.require_email_verified },
+    { name: 'phone', on: !!promotion.require_phone_verified },
+    { name: 'profile', on: !!promotion.require_profile_verified },
+  ];
+  const active = enabled.filter((e) => e.on);
+
+  if (!active.length) {
+    return { required: 0, satisfied: 0, checks: [] };
   }
 
   const rows = await qr.query(
@@ -99,17 +119,54 @@ export async function assertVerification(
     [userId],
   );
   if (!rows.length) throw new ForbiddenException('User not found');
-
   const u = rows[0];
-  if (promotion.require_email_verified && !u.is_email_verified) {
-    throw new ForbiddenException('Email verification required for this promotion');
-  }
-  if (promotion.require_phone_verified && !u.phone_verified) {
-    throw new ForbiddenException('Phone verification required for this promotion');
-  }
-  if (promotion.require_profile_verified && u.profile_status !== 'APPROVED') {
-    throw new ForbiddenException('Profile verification required for this promotion');
-  }
+
+  const passedBy: Record<string, boolean> = {
+    email: !!u.is_email_verified,
+    phone: !!u.phone_verified,
+    profile: u.profile_status === 'APPROVED',
+  };
+
+  const checks = enabled.map((e) => ({
+    name: e.name,
+    enabled: e.on,
+    passed: e.on && passedBy[e.name],
+  }));
+
+  // Clamped to what is actually switched on: a count of 3 against two
+  // enabled toggles is an admin mistake that would make the promotion
+  // impossible to win, which is worse than treating it as "all of them".
+  const required =
+    promotion.verify_count === null || promotion.verify_count === undefined
+      ? active.length
+      : Math.min(Math.max(Number(promotion.verify_count), 0), active.length);
+
+  return {
+    required,
+    satisfied: checks.filter((c) => c.passed).length,
+    checks,
+  };
+}
+
+export async function assertVerification(
+  qr: QueryRunner,
+  userId: number,
+  promotion: any,
+): Promise<void> {
+  const state = await evaluateVerification(qr, userId, promotion);
+  if (state.satisfied >= state.required) return;
+
+  const missing = state.checks
+    .filter((c) => c.enabled && !c.passed)
+    .map((c) => ({ email: 'email', phone: 'mobile number', profile: 'profile' })[c.name])
+    .join(', ');
+
+  throw new ForbiddenException(
+    state.required === 1
+      ? `Verify your ${missing} to claim this promotion`
+      : `This promotion needs ${state.required} verifications; you have ` +
+          `${state.satisfied}. Still to verify: ${missing}`,
+  );
 }
 
 // ─── Frequency / cooldown ───────────────────────────────────────
@@ -167,94 +224,155 @@ export async function assertFrequencyAndCooldown(
 }
 
 // ─── Anti-fraud uniqueness ──────────────────────────────────────
+//
+// Each enabled flag asks: has any OTHER user already claimed this promotion
+// while sharing this identifier with the player in front of us?
+//
+// Every enabled check is now evaluated rather than throwing on the first
+// hit, and `violate_count` says how many may fail before the player is
+// refused. 0 — the default, and the behaviour before the column existed —
+// means none.
+//
+// The threshold exists because these signals are not equally damning. Two
+// players on one mobile network share an IP; a brother and sister share a
+// tablet. An operator who wants to tolerate one coincidence had no option
+// but to switch the check off for everybody, which is strictly worse.
+export interface UniquenessState {
+  allowed: number;
+  violated: Array<{ name: string; reason: string }>;
+  evaluated: string[];
+}
+
+export async function evaluateUniqueness(
+  qr: QueryRunner,
+  userId: number,
+  promotion: any,
+  ctx: ApplyContext,
+): Promise<UniquenessState> {
+  const violated: Array<{ name: string; reason: string }> = [];
+  const evaluated: string[] = [];
+
+  /** Run one check. A query that cannot run is not a violation. */
+  const check = async (
+    name: string,
+    enabled: boolean,
+    reason: string,
+    sql: string,
+    params: any[],
+  ) => {
+    if (!enabled) return;
+    evaluated.push(name);
+    const rows = await qr.query(sql, params).catch(() => []);
+    if (rows.length) violated.push({ name, reason });
+  };
+
+  await check(
+    'email',
+    !!promotion.unique_check_email,
+    'an account with the same email has already claimed it',
+    `SELECT 1
+       FROM user_promotion_claims upc
+       JOIN users me   ON me.id  = $1
+       JOIN users them ON them.id = upc.user_id
+      WHERE upc.promotion_id = $2
+        AND upc.user_id != $1
+        AND them.email IS NOT NULL
+        AND me.email IS NOT NULL
+        AND LOWER(them.email) = LOWER(me.email)
+      LIMIT 1`,
+    [userId, promotion.id],
+  );
+
+  await check(
+    'phone',
+    !!promotion.unique_check_phone,
+    'an account with the same phone number has already claimed it',
+    `SELECT 1
+       FROM user_promotion_claims upc
+      WHERE upc.promotion_id = $1
+        AND upc.user_id != $2
+        AND upc.user_id IN (
+          SELECT user_id FROM user_phone_numbers
+           WHERE phone_number IN (
+             SELECT phone_number FROM user_phone_numbers WHERE user_id = $2
+           )
+        )
+      LIMIT 1`,
+    [promotion.id, userId],
+  );
+
+  // Names are compared case- and whitespace-insensitively, and a blank name
+  // never matches: otherwise every player who left it empty would collide
+  // with every other, and the first one to claim would lock out the rest.
+  await check(
+    'name',
+    !!promotion.unique_check_name,
+    'an account with the same name has already claimed it',
+    `SELECT 1
+       FROM user_promotion_claims upc
+       JOIN users me   ON me.id  = $1
+       JOIN users them ON them.id = upc.user_id
+      WHERE upc.promotion_id = $2
+        AND upc.user_id != $1
+        AND NULLIF(BTRIM(COALESCE(me.full_name, '')), '') IS NOT NULL
+        AND LOWER(BTRIM(them.full_name)) = LOWER(BTRIM(me.full_name))
+      LIMIT 1`,
+    [userId, promotion.id],
+  );
+
+  await check(
+    'ip',
+    !!promotion.unique_check_ip_address && !!ctx.ipAddress,
+    'this promotion has already been claimed from this IP address',
+    `SELECT 1 FROM user_promotion_claims
+      WHERE promotion_id = $1 AND user_id != $2 AND ip_address = $3
+      LIMIT 1`,
+    [promotion.id, userId, ctx.ipAddress],
+  );
+
+  await check(
+    'device',
+    !!promotion.unique_check_device_fp && !!ctx.deviceFingerprint,
+    'this promotion has already been claimed from this device',
+    `SELECT 1 FROM user_promotion_claims
+      WHERE promotion_id = $1 AND user_id != $2 AND device_fingerprint = $3
+      LIMIT 1`,
+    [promotion.id, userId, ctx.deviceFingerprint],
+  );
+
+  await check(
+    'bank',
+    !!promotion.unique_check_bank_account && !!ctx.bankAccount,
+    'this promotion has already been claimed with this bank account',
+    `SELECT 1
+       FROM user_promotion_claims upc
+       JOIN deposits d ON d.id = upc.deposit_id
+      WHERE upc.promotion_id = $1
+        AND upc.user_id != $2
+        AND d.account_number = $3
+      LIMIT 1`,
+    [promotion.id, userId, ctx.bankAccount],
+  );
+
+  return {
+    allowed: Math.max(Number(promotion.violate_count ?? 0), 0),
+    violated,
+    evaluated,
+  };
+}
+
 export async function assertAntiFraud(
   qr: QueryRunner,
   userId: number,
   promotion: any,
   ctx: ApplyContext,
 ): Promise<void> {
-  // Each flag means: NO OTHER USER may have previously claimed this promo
-  // sharing the same identifier as the current user.
+  const state = await evaluateUniqueness(qr, userId, promotion, ctx);
+  if (state.violated.length <= state.allowed) return;
 
-  if (promotion.unique_check_email) {
-    const rows = await qr.query(
-      `SELECT 1
-       FROM user_promotion_claims upc
-       JOIN users me   ON me.id  = $1
-       JOIN users them ON them.id = upc.user_id
-       WHERE upc.promotion_id = $2
-         AND upc.user_id != $1
-         AND them.email IS NOT NULL
-         AND me.email IS NOT NULL
-         AND LOWER(them.email) = LOWER(me.email)
-       LIMIT 1`,
-      [userId, promotion.id],
-    );
-    if (rows.length) {
-      throw new ForbiddenException('This promotion was already claimed by an account with the same email');
-    }
-  }
-
-  if (promotion.unique_check_phone) {
-    const rows = await qr.query(
-      `SELECT 1
-       FROM user_promotion_claims upc
-       WHERE upc.promotion_id = $1
-         AND upc.user_id != $2
-         AND upc.user_id IN (
-           SELECT user_id FROM user_phone_numbers
-           WHERE phone_number IN (
-             SELECT phone_number FROM user_phone_numbers WHERE user_id = $2
-           )
-         )
-       LIMIT 1`,
-      [promotion.id, userId],
-    );
-    if (rows.length) {
-      throw new ForbiddenException('This promotion was already claimed by an account with the same phone');
-    }
-  }
-
-  if (promotion.unique_check_ip_address && ctx.ipAddress) {
-    const rows = await qr.query(
-      `SELECT 1 FROM user_promotion_claims
-       WHERE promotion_id = $1 AND user_id != $2 AND ip_address = $3
-       LIMIT 1`,
-      [promotion.id, userId, ctx.ipAddress],
-    );
-    if (rows.length) {
-      throw new ForbiddenException('This promotion was already claimed from this IP address');
-    }
-  }
-
-  if (promotion.unique_check_device_fp && ctx.deviceFingerprint) {
-    const rows = await qr.query(
-      `SELECT 1 FROM user_promotion_claims
-       WHERE promotion_id = $1 AND user_id != $2 AND device_fingerprint = $3
-       LIMIT 1`,
-      [promotion.id, userId, ctx.deviceFingerprint],
-    );
-    if (rows.length) {
-      throw new ForbiddenException('This promotion was already claimed from this device');
-    }
-  }
-
-  if (promotion.unique_check_bank_account && ctx.bankAccount) {
-    // Compares against bank accounts seen in deposits table by other users
-    // who already claimed this promo. Adjust column name if your deposits
-    // table uses a different field (e.g. account_number, bank_acc_number).
-    const rows = await qr.query(
-      `SELECT 1
-       FROM user_promotion_claims upc
-       JOIN deposits d ON d.id = upc.deposit_id
-       WHERE upc.promotion_id = $1
-         AND upc.user_id != $2
-         AND d.account_number = $3
-       LIMIT 1`,
-      [promotion.id, userId, ctx.bankAccount],
-    ).catch(() => []);  // tolerate schema mismatch
-    if (rows.length) {
-      throw new ForbiddenException('This promotion was already claimed using this bank account');
-    }
-  }
+  // The player is told one reason, not the full list. Spelling out exactly
+  // which signals matched is a guide to evading them.
+  throw new ForbiddenException(
+    `This promotion is not available on this account: ${state.violated[0].reason}`,
+  );
 }

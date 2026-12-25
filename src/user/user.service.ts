@@ -13,12 +13,14 @@ import {
 } from '../common/channel-attribution';
 import { dayStartSql, dayEndExclusiveSql } from '../common/business-time';
 import { LaafficService } from '../laaffic/laaffic.service';
+import { PromotionEngineService } from '../promotion/promotion-engine.service';
 
 @Injectable()
 export class UserService {
   constructor(
     private dataSource: DataSource,
     private laafficService: LaafficService,
+    private promotionEngine: PromotionEngineService,
   ) {}
 
   private generateOtp(): string {
@@ -312,6 +314,12 @@ export class UserService {
       `UPDATE user_phone_numbers SET is_verified = true WHERE id = $1 AND user_id = $2`,
       [phoneId, userId],
     );
+
+    // Awaited, not fired and forgotten: the player should see the bonus in
+    // the balance the UI refreshes right after this returns, rather than a
+    // second or two later with no explanation. It cannot throw.
+    await this.promotionEngine.tryAwardOnVerification(userId, 'PHONE');
+
     return { message: 'Phone verified' };
   }
 
@@ -1344,4 +1352,4 @@ async adminVerifyPhone(
     is_verified: isVerified,
   };
 }
-}
+}

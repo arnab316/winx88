@@ -229,9 +229,23 @@ export class CreatePromotionDto {
   @IsOptional() @IsBoolean() uniqueCheckDeviceFp?: boolean;
   @IsOptional() @IsBoolean() uniqueCheckPhone?: boolean;
 
+  @IsOptional() @IsBoolean() uniqueCheckName?: boolean;
+
+  /**
+   * How many of the enabled KYC uniqueness checks may fail and still pass.
+   * 0 (the default) means none.
+   */
+  @IsOptional() @IsInt() @Min(0) violateCount?: number;
+
   @IsOptional() @IsBoolean() requireEmailVerified?: boolean;
   @IsOptional() @IsBoolean() requirePhoneVerified?: boolean;
   @IsOptional() @IsBoolean() requireProfileVerified?: boolean;
+
+  /**
+   * How many of the enabled verifications a player needs. Omit for "all of
+   * them", which is how promotions behaved before this existed.
+   */
+  @IsOptional() @IsInt() @Min(0) verifyCount?: number;
 
   // ── Code Setting / chaining ──
   @IsOptional() @IsInt() linkedPromotionId?: number;
@@ -380,9 +394,23 @@ export class UpdatePromotionDto {
   @IsOptional() @IsBoolean() uniqueCheckDeviceFp?: boolean;
   @IsOptional() @IsBoolean() uniqueCheckPhone?: boolean;
 
+  @IsOptional() @IsBoolean() uniqueCheckName?: boolean;
+
+  /**
+   * How many of the enabled KYC uniqueness checks may fail and still pass.
+   * 0 (the default) means none.
+   */
+  @IsOptional() @IsInt() @Min(0) violateCount?: number;
+
   @IsOptional() @IsBoolean() requireEmailVerified?: boolean;
   @IsOptional() @IsBoolean() requirePhoneVerified?: boolean;
   @IsOptional() @IsBoolean() requireProfileVerified?: boolean;
+
+  /**
+   * How many of the enabled verifications a player needs. Omit for "all of
+   * them", which is how promotions behaved before this existed.
+   */
+  @IsOptional() @IsInt() @Min(0) verifyCount?: number;
 
   @IsOptional() @IsInt() linkedPromotionId?: number;
 
@@ -462,4 +490,4 @@ export class ForfeitClaimDto {
   @IsInt() claimId: number = 0;
   @IsIn(FORFEIT_TYPES) forfeitType: ForfeitType = 'BONUS';
   @IsString() @Length(3, 500) reason: string = '';
-}
+}

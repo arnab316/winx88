@@ -288,6 +288,23 @@ export class AiSupportPaymentService {
       });
     }
 
+    const [open] = await this.dataSource.query(
+      `SELECT withdrawal_code, amount
+         FROM withdrawals
+        WHERE user_id = $1 AND status = 'PENDING'
+        ORDER BY requested_at ASC
+        LIMIT 1`,
+      [userId],
+    );
+    if (open) {
+      blockers.push({
+        code: 'WITHDRAWAL_PENDING',
+        message:
+          `A withdrawal is already awaiting approval ` +
+          `(${open.withdrawal_code}, ${open.amount}).`,
+      });
+    }
+
     // Tier limits are CONFIGURATION, read here and enforced in WalletService.
     const [limits] = await this.dataSource.query(
       `SELECT withdrawal_min, withdrawal_max,

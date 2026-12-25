@@ -540,6 +540,109 @@ export class PromotionEngineService  {
   }
  
   // ═════════════════════════════════════════════════════════════
+  // PUBLIC API: award a free reward the moment a player qualifies
+  //
+  // A bonus gated on "verify your mobile number" cannot be handed out at
+  // registration: the player has not verified anything yet, and
+  // tryAwardSignupBonus runs inside the registration transaction. It fails
+  // its own eligibility check and returns null, which is why a Free Reward
+  // with Verify Mobile switched on could never pay out — nothing ever
+  // looked again.
+  //
+  // This is the second look. Call it after a verification completes, and it
+  // awards any auto-award promotion the player now qualifies for.
+  //
+  // Three properties it must have, and each one is load-bearing:
+  //
+  //  1. It NEVER throws. Verifying a phone number must not fail because a
+  //     bonus could not be paid.
+  //  2. It runs in its OWN transaction, after the caller's has committed.
+  //     Sharing one would let a bonus failure roll back the verification
+  //     that earned it.
+  //  3. It pays each promotion to each player at most once, enforced by a
+  //     unique index rather than by checking first — a player verifying a
+  //     phone and an email within the same second must not be paid twice.
+  // ═════════════════════════════════════════════════════════════
+  async tryAwardOnVerification(
+    userId: number,
+    trigger: 'PHONE' | 'EMAIL' | 'PROFILE',
+  ): Promise<void> {
+    try {
+      const promotions = await this.dataSource.query(
+        `SELECT p.id
+           FROM promotions p
+          WHERE p.is_active = TRUE
+            AND p.kind IN ('FREE_REWARD', 'REGISTRATION')
+            AND (p.starts_at IS NULL OR p.starts_at <= NOW())
+            AND (p.ends_at   IS NULL OR p.ends_at   >  NOW())
+            AND NOT EXISTS (
+              SELECT 1 FROM promotion_auto_awards a
+               WHERE a.user_id = $1 AND a.promotion_id = p.id
+            )
+          ORDER BY p.id ASC`,
+        [userId],
+      );
+
+      for (const promo of promotions) {
+        await this.awardOne(userId, Number(promo.id), trigger);
+      }
+    } catch (err: any) {
+      // Includes the case where the migration has not been run yet and
+      // promotion_auto_awards does not exist. A missing bonus table is not
+      // a reason to fail someone's OTP.
+      this.logger.warn(
+        'auto-award check failed',
+        `userId=${userId} trigger=${trigger}: ${err?.message}`,
+      );
+    }
+  }
+
+  /** One promotion, one player, in its own transaction. Never throws. */
+  private async awardOne(
+    userId: number,
+    promotionId: number,
+    trigger: string,
+  ): Promise<void> {
+    const qr = this.dataSource.createQueryRunner();
+    await qr.connect();
+    await qr.startTransaction();
+    try {
+      // Claim the right to pay BEFORE paying. If a concurrent verification
+      // got here first this violates the unique index and rolls the whole
+      // thing back, having paid nothing — which is the point. Checking
+      // first and inserting afterwards leaves a window where both callers
+      // see no row and both pay.
+      await qr.query(
+        `INSERT INTO promotion_auto_awards (user_id, promotion_id, trigger)
+         VALUES ($1, $2, $3)`,
+        [userId, promotionId, trigger],
+      );
+
+      await this.apply(qr, userId, promotionId, {
+        kind: 'REGISTRATION',
+        depositAmount: 0,
+      });
+
+      await qr.commitTransaction();
+      this.logger.log(
+        `auto-awarded promotion ${promotionId} to user ${userId} on ${trigger}`,
+      );
+    } catch (err: any) {
+      await qr.rollbackTransaction().catch(() => undefined);
+      // Not eligible yet is the NORMAL outcome here, not a problem: this
+      // runs on every verification, and most of the time the player has not
+      // met the gates. Logged at debug so a real failure is not buried in
+      // it. The rollback also removed the auto_awards row, so a later
+      // verification gets a fresh attempt.
+      this.logger.debug(
+        `auto-award skipped promo=${promotionId} user=${userId}: ${err?.message}`,
+      );
+    } finally {
+      await qr.release();
+    }
+  }
+
+  // ═════════════════════════════════════════════════════════════
   // PUBLIC API: admin manual bonus
   // ═════════════════════════════════════════════════════════════
   async grantManualBonus(dto: GrantManualBonusDto, adminId: number) {
@@ -976,11 +1079,13 @@ export class PromotionEngineService  {
            cycle_length_minutes, cycle_length_unit, cycle_repeat,
            payout_delay_minutes, check_min_deposit, check_wallet_balance,
            check_withdrawal, check_bonus_amount, cashback_min_deposit,
-           min_payout, max_payout, cashback_multiplier)
+           min_payout, max_payout, cashback_multiplier,
+           verify_count, violate_count, unique_check_name)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                  $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,
                  $39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53,$54,
-                 $55,$56,$57,$58,$59,$60,$61,$62,$63,$64,$65,$66,$67,$68,$69)
+                 $55,$56,$57,$58,$59,$60,$61,$62,$63,$64,$65,$66,$67,$68,$69,
+                 $70,$71,$72)
          RETURNING *`,
         [
           dto.title,
@@ -1060,6 +1165,12 @@ export class PromotionEngineService  {
           dto.minPayout ?? null,
           dto.maxPayout ?? null,
           dto.cashbackMultiplier ?? null,
+          // NULL, not 0: null means "all the enabled verifications", which
+          // is how every promotion written before this column behaved. A 0
+          // would mean "none required" and quietly open the gate.
+          dto.verifyCount ?? null,
+          dto.violateCount ?? 0,
+          dto.uniqueCheckName ?? false,
         ],
       );
       let created = result[0];
@@ -1145,6 +1256,9 @@ export class PromotionEngineService  {
       require_email_verified:    dto.requireEmailVerified,
       require_phone_verified:    dto.requirePhoneVerified,
       require_profile_verified:  dto.requireProfileVerified,
+      verify_count:              dto.verifyCount,
+      violate_count:             dto.violateCount,
+      unique_check_name:         dto.uniqueCheckName,
       linked_promotion_id:       dto.linkedPromotionId,
       auto_approve:              dto.autoApprove,
       auto_complete:             dto.autoComplete,
