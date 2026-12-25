@@ -1194,8 +1194,11 @@ export class WalletService {
     await qr.startTransaction();
 
     try {
+      // Lock the row BEFORE checking its status: two simultaneous decisions
+      // (double-click, two admins) would otherwise both see PENDING and both
+      // move the money. The second one now waits, then sees it is decided.
       const wdrs = await qr.query(
-        `SELECT * FROM withdrawals WHERE id = $1 LIMIT 1`,
+        `SELECT * FROM withdrawals WHERE id = $1 LIMIT 1 FOR UPDATE`,
         [dto.withdrawalId],
       );
       if (!wdrs.length) throw new NotFoundException('Withdrawal not found');
