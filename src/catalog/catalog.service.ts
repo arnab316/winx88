@@ -311,6 +311,57 @@ export class CatalogService {
     return { total: data.length, data };
   }
 
+  /** Where each integration's settled bets land, and how they name a provider. */
+  private static readonly BET_LEDGERS: Record<string, string> = {
+    NEXUS: `SELECT DISTINCT UPPER(provider_code) AS ref FROM nexus_transactions WHERE created_at >= $1`,
+    OROPLAY: `SELECT DISTINCT UPPER(vendor_code) AS ref FROM oroplay_transactions WHERE created_at >= $1`,
+    PALACE: `SELECT DISTINCT UPPER(provider_id::text) AS ref FROM slot_transactions WHERE created_at >= $1`,
+    SPORTS: `SELECT 'HOUSE' AS ref WHERE EXISTS (SELECT 1 FROM sports_bet_logs WHERE created_at >= $1)`,
+    OWN: `SELECT 'HOUSE' AS ref WHERE EXISTS (SELECT 1 FROM bets WHERE placed_at >= $1)`,
+  };
+  private activityCache?: {
+    at: number;
+    data: { days: number; active: string[]; unknownSources: string[] };
+  };
+
+  /**
+   * Which providers have sent a bet in the last 30 days, as the same
+   * "SOURCE:VENDOR" codes getProviders() returns. A bonus limited to providers
+   * nobody can play is impossible to clear, and the form warns about it.
+   *
+   * A source that cannot be read (table missing, or too slow) is reported as
+   * unknown, never as inactive. Each read has a short time limit and the
+   * answer is kept for 10 minutes, because these ledgers are large.
+   */
+  async getProviderActivity() {
+    const cached = this.activityCache;
+    if (cached && Date.now() - cached.at < 10 * 60_000) return cached.data;
+
+    const days = 30;
+    const since = new Date(Date.now() - days * 86_400_000);
+    const active: string[] = [];
+    const unknownSources: string[] = [];
+
+    await this.dataSource.transaction(async (m) => {
+      await m.query(`SET LOCAL statement_timeout = '4s'`);
+      for (const [source, sql] of Object.entries(CatalogService.BET_LEDGERS)) {
+        await m.query('SAVEPOINT activity');
+        try {
+          const rows = await m.query(sql, [since]);
+          for (const r of rows) if (r.ref) active.push(`${source}:${r.ref}`);
+        } catch (e: any) {
+          await m.query('ROLLBACK TO SAVEPOINT activity');
+          unknownSources.push(source);
+          this.logger.warn(`provider activity for ${source} unavailable: ${e.message}`);
+        }
+      }
+    });
+
+    const data = { days, active, unknownSources };
+    this.activityCache = { at: Date.now(), data };
+    return data;
+  }
+
   // Convenience: everything the bonus form needs in one call.
   async getAll(search?: string) {
     const [categories, games] = await Promise.all([

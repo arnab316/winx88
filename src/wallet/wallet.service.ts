@@ -33,6 +33,14 @@ import { ReferralEngineService } from '../referral/referral-engine.service';
 import { phoneMatchForms } from '../common/phone.util';
 import { assertUserActive } from '../common/account-status.util';
 import { MetaCapiService } from '../meta/meta-capi.service';
+import {
+  PAYOUT_TYPES,
+  PAYOUT_TYPE_LABEL,
+  ensurePayoutTypeSchema,
+  readPayoutTypes,
+  walletOfGateway,
+  type PayoutType,
+} from '../payouts/payout-types';
 
 @Injectable()
 export class WalletService {
@@ -590,6 +598,10 @@ export class WalletService {
         //   5. Write financial_ledger entry for the bonus credit
         let promoResult: any = null;
         if (dep.promotion_id) {
+          // The savepoint undoes a promo that failed half way, so the player
+          // never keeps a bonus whose wagering was not created, and a failed
+          // statement cannot take the whole deposit down with it.
+          await qr.query('SAVEPOINT deposit_promo');
           try {
             promoResult = await this.promotionEngine.apply(
               qr,
@@ -602,7 +614,9 @@ export class WalletService {
                 adminId: dto.adminId ?? undefined,
               },
             );
+            await qr.query('RELEASE SAVEPOINT deposit_promo');
           } catch (e: any) {
+            await qr.query('ROLLBACK TO SAVEPOINT deposit_promo');
             // Promo became invalid between request and approval.
             // Common causes: expired, pool exhausted by parallel claim,
             // admin deactivated it, member group changed.
@@ -612,10 +626,12 @@ export class WalletService {
             );
             promoResult = { skipped: true, reason: e.message };
           }
-        } else {
+        }
+        if (!dep.promotion_id || promoResult?.skipped) {
           // ─── DEFAULT DEPOSIT TURNOVER ──────────────────────────
-          // No promo attached → still create a default 1× turnover
-          // requirement (deposit 1000 → 1000 to wager off before withdrawal).
+          // No promo attached, or the promo was skipped → still create a
+          // default 1× turnover requirement (deposit 1000 → 1000 to wager off
+          // before withdrawal).
           // The promo branch above creates its own turnover via the engine.
           await this.turnoverService.createFromDeposit(
             qr,
@@ -972,11 +988,14 @@ export class WalletService {
   //     2. Gateway exists + active
   //     3. No pending bets (game settlement guard)
   //     4. No active turnover requirements
-  //     5. No other withdrawal still PENDING
+  //     5. No other withdrawal still PENDING or PROCESSING
   //     6. Sufficient balance
   //   Then locks the requested amount and creates withdrawal row.
   // ═════════════════════════════════════════════════════════════
   async requestWithdrawal(dto: WithdrawalRequestDto) {
+    // Outside the transaction: DDL must not share the request's fate.
+    await ensurePayoutTypeSchema(this.dataSource);
+
     const qr = this.dataSource.createQueryRunner();
     await qr.connect();
     await qr.startTransaction();
@@ -985,11 +1004,29 @@ export class WalletService {
       await assertUserActive(qr, dto.userId);
 
       const gateway = await qr.query(
-        `SELECT id FROM payment_gateways WHERE id = $1 AND is_active = true LIMIT 1`,
+        `SELECT id, name FROM payment_gateways WHERE id = $1 AND is_active = true LIMIT 1`,
         [dto.gatewayId],
       );
       if (!gateway.length)
         throw new BadRequestException('Payment gateway not found or inactive');
+
+      // Cash Out / Send Money, for mobile wallets only. The admin turns each
+      // type on or off per wallet; checked here, not only hidden in the UI, so
+      // an old page or a hand-made request cannot use a switched-off type.
+      const payoutWallet = walletOfGateway(gateway[0].name);
+      const payoutType: PayoutType | null = payoutWallet
+        ? (dto.payoutType ?? 'CASHOUT')
+        : null;
+      if (payoutWallet && payoutType) {
+        const types = (await readPayoutTypes(qr))[payoutWallet];
+        if (!types[payoutType]) {
+          const other = PAYOUT_TYPES.find((x) => x !== payoutType && types[x]);
+          throw new BadRequestException(
+            `${PAYOUT_TYPE_LABEL[payoutType]} is not available for ${gateway[0].name} right now.` +
+              (other ? ` Please choose ${PAYOUT_TYPE_LABEL[other]}.` : ''),
+          );
+        }
+      }
 
       // VIP-tier banking toggles: tier master switch + per-channel toggle.
       await this.assertTierChannelAllowed(qr, dto.userId, dto.gatewayId, 'WITHDRAWAL');
@@ -1095,10 +1132,12 @@ export class WalletService {
       // One open withdrawal request at a time (same rule as deposits).
       // Checked AFTER the wallet row lock so two simultaneous requests
       // cannot both pass: the second waits, then sees the first's row.
+      // PROCESSING (sent to a payout provider, not yet confirmed) is still
+      // open: its money is locked and the request is live.
       const open = await qr.query(
         `SELECT withdrawal_code, amount
            FROM withdrawals
-          WHERE user_id = $1 AND status = 'PENDING'
+          WHERE user_id = $1 AND status IN ('PENDING', 'PROCESSING')
           ORDER BY requested_at ASC
           LIMIT 1`,
         [dto.userId],
@@ -1141,6 +1180,19 @@ export class WalletService {
         ],
       );
       const withdrawalId = Number(withdrawal[0].id);
+
+      if (dto.requestedProvider) {
+        await qr.query(
+          `UPDATE withdrawals SET requested_provider = $1 WHERE id = $2`,
+          [dto.requestedProvider, withdrawalId],
+        );
+      }
+      if (payoutType) {
+        await qr.query(`UPDATE withdrawals SET payout_type = $1 WHERE id = $2`, [
+          payoutType,
+          withdrawalId,
+        ]);
+      }
 
       await this.financialLedger.write({
         qr,
@@ -1189,9 +1241,64 @@ export class WalletService {
   //   REJECT:  locked amount → refunded back to balance.
   // ═════════════════════════════════════════════════════════════
   async decideWithdrawal(dto: AdminWithdrawalDecideDto) {
+    return this.decideWithdrawalInner(dto, { statuses: ['PENDING'] });
+  }
+
+  /**
+   * Settle a payout that was sent to a provider (status PROCESSING).
+   *
+   * The same money movement as an admin decision, but the trigger is the
+   * provider's VERIFIED answer, so it works on PROCESSING rows and can run
+   * with no admin at all (webhook / reconciler). PAID takes the approve path,
+   * FAILED takes the refund path.
+   */
+  async settleProviderWithdrawal(args: {
+    withdrawalId: number;
+    outcome: 'PAID' | 'FAILED';
+    adminId?: number | null;
+    reason?: string;
+    providerStatus?: string;
+    providerTrxId?: string | null;
+  }) {
+    return this.decideWithdrawalInner(
+      {
+        withdrawalId: args.withdrawalId,
+        adminId: args.adminId ?? null,
+        action: args.outcome === 'PAID' ? 'APPROVE' : 'REJECT',
+        rejectionReason: args.reason,
+      },
+      {
+        statuses: ['PROCESSING'],
+        provider: {
+          status: args.providerStatus ?? null,
+          trxId: args.providerTrxId ?? null,
+        },
+      },
+    );
+  }
+
+  /**
+   * The one place a withdrawal's money actually moves.
+   *
+   * `statuses` is what the row is allowed to be in: PENDING for an admin
+   * decision, PROCESSING for a provider settlement. `provider` carries the
+   * gateway's own status/trx id when the trigger was a provider rather than a
+   * person, and its presence is also what tells the approve branch not to
+   * stamp the row MANUAL.
+   */
+  private async decideWithdrawalInner(
+    dto: Omit<AdminWithdrawalDecideDto, 'adminId'> & { adminId: number | null },
+    opts: {
+      statuses: string[];
+      provider?: { status: string | null; trxId: string | null };
+    },
+  ) {
     const qr = this.dataSource.createQueryRunner();
     await qr.connect();
     await qr.startTransaction();
+    // A provider settlement has no admin behind it, and the ledger must not
+    // claim one: a webhook-driven approval is the SYSTEM acting, not a person.
+    const actorType = dto.adminId == null ? 'SYSTEM' : 'ADMIN';
 
     try {
       // Lock the row BEFORE checking its status: two simultaneous decisions
@@ -1204,7 +1311,7 @@ export class WalletService {
       if (!wdrs.length) throw new NotFoundException('Withdrawal not found');
 
       const wdr = wdrs[0];
-      if (wdr.status !== 'PENDING')
+      if (!opts.statuses.includes(wdr.status))
         throw new BadRequestException(`Withdrawal already ${wdr.status}`);
 
       const wallet = await this.getWalletForUpdate(qr, wdr.user_id);
@@ -1226,10 +1333,32 @@ export class WalletService {
         await qr.query(
           `UPDATE withdrawals
            SET status = 'APPROVED', decided_at = NOW(),
-               approved_by_admin_id = $1, updated_at = NOW()
+               approved_by_admin_id = COALESCE($1, approved_by_admin_id),
+               updated_at = NOW()
            WHERE id = $2`,
           [dto.adminId, dto.withdrawalId],
         );
+
+        if (opts.provider) {
+          await qr.query(
+            `UPDATE withdrawals
+                SET provider_status = COALESCE($1, provider_status),
+                    provider_trx_id = COALESCE($2, provider_trx_id)
+              WHERE id = $3`,
+            [opts.provider.status, opts.provider.trxId, dto.withdrawalId],
+          );
+        } else {
+          // Approved by hand: record that, and the admin's own transaction id
+          // when they gave one.
+          const trx = (dto.payoutTrxId ?? '').trim().slice(0, 80) || null;
+          await qr.query(
+            `UPDATE withdrawals
+                SET provider = COALESCE(provider, 'MANUAL'),
+                    provider_trx_id = COALESCE($1, provider_trx_id)
+              WHERE id = $2`,
+            [trx, dto.withdrawalId],
+          );
+        }
 
         await this.financialLedger.write({
           qr,
@@ -1247,8 +1376,10 @@ export class WalletService {
           referenceType: 'WITHDRAWAL',
           referenceId: dto.withdrawalId,
           status: 'SUCCESS',
-          description: 'Withdrawal approved by admin',
-          createdByType: 'ADMIN',
+          description: opts.provider
+            ? 'Withdrawal paid out by payment provider'
+            : 'Withdrawal approved by admin',
+          createdByType: actorType,
           createdById: dto.adminId ?? undefined,
         });
 
@@ -1277,10 +1408,20 @@ export class WalletService {
         await qr.query(
           `UPDATE withdrawals
            SET status = 'REJECTED', decided_at = NOW(),
-               approved_by_admin_id = $1, rejection_reason = $2, updated_at = NOW()
+               approved_by_admin_id = COALESCE($1, approved_by_admin_id),
+               rejection_reason = $2, updated_at = NOW()
            WHERE id = $3`,
           [dto.adminId, dto.rejectionReason ?? null, dto.withdrawalId],
         );
+
+        if (opts.provider) {
+          await qr.query(
+            `UPDATE withdrawals
+                SET provider_status = COALESCE($1, provider_status)
+              WHERE id = $2`,
+            [opts.provider.status, dto.withdrawalId],
+          );
+        }
 
         await this.financialLedger.write({
           qr,
@@ -1299,7 +1440,7 @@ export class WalletService {
           referenceId: dto.withdrawalId,
           status: 'FAILED',
           description: dto.rejectionReason ?? 'Withdrawal rejected. Amount refunded.',
-          createdByType: 'ADMIN',
+          createdByType: actorType,
           createdById: dto.adminId ?? undefined,
         });
 
@@ -2120,6 +2261,15 @@ async getPendingDeposits(q: DepositListQuery = {}) {
          w.requested_at,
          w.decided_at,
          w.rejection_reason,
+         -- Payout: what the player chose, and who paid it
+         w.payout_type,
+         w.requested_provider,
+         w.provider,
+         w.provider_status,
+         w.provider_ref,
+         w.provider_trx_id,
+         w.provider_error,
+         w.provider_sent_at,
          -- User info
          u.full_name,
          u.username,

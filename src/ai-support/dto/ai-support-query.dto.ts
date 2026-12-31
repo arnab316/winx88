@@ -28,7 +28,7 @@ export class PaginationQueryDto {
 }
 
 export const DEPOSIT_STATUSES = ['PENDING', 'APPROVED', 'REJECTED'] as const;
-export const WITHDRAWAL_STATUSES = ['PENDING', 'APPROVED', 'REJECTED'] as const;
+export const WITHDRAWAL_STATUSES = ['PENDING', 'PROCESSING', 'APPROVED', 'REJECTED'] as const;
 
 export class DepositQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional({ enum: DEPOSIT_STATUSES })

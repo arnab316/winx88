@@ -232,6 +232,8 @@ export class AiSupportPaymentService {
     switch (status) {
       case 'PENDING':
         return 'This withdrawal is queued for processing.';
+      case 'PROCESSING':
+        return 'This withdrawal was sent to the payment provider and is waiting for confirmation.';
       case 'APPROVED':
         return 'This withdrawal was approved and sent.';
       case 'REJECTED':
@@ -291,7 +293,7 @@ export class AiSupportPaymentService {
     const [open] = await this.dataSource.query(
       `SELECT withdrawal_code, amount
          FROM withdrawals
-        WHERE user_id = $1 AND status = 'PENDING'
+        WHERE user_id = $1 AND status IN ('PENDING', 'PROCESSING')
         ORDER BY requested_at ASC
         LIMIT 1`,
       [userId],

@@ -853,7 +853,7 @@ export class VipService {
               COALESCE(tb.deposit_enabled, TRUE)    AS deposit_enabled,
               COALESCE(tb.withdrawal_enabled, TRUE) AS withdrawal_enabled
          FROM (SELECT DISTINCT name FROM payment_gateways
-                WHERE LOWER(name) <> 'winypay') g
+                WHERE LOWER(name) NOT IN ('winypay', 'firepay')) g
          LEFT JOIN tier_banks tb ON tb.level = $1 AND tb.channel = g.name
         ORDER BY g.name`,
       [level],

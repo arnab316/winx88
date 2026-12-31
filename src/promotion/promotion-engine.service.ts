@@ -11,6 +11,7 @@ import { FinancialLedgerService } from '../ledger/financial-ledger.service';
 import { TurnoverService } from '../turnover/turnover.service';
 import { MemberGroupService } from '../member-group/member-group.service';
 import { CashbackService } from './cashback.service';
+import { NotificationService } from '../notification/notification.service';
 import {
   CreatePromotionDto,
   UpdatePromotionDto,
@@ -50,6 +51,8 @@ export class PromotionEngineService  {
     private turnoverService: TurnoverService,
     private memberGroupService: MemberGroupService,
     private cashback: CashbackService,
+    // NotificationModule is @Global, so nothing needs importing in the module.
+    private notifications: NotificationService,
       ) {}
 
        // ═════════════════════════════════════════════════════════════
@@ -153,9 +156,7 @@ export class PromotionEngineService  {
       [userId, promotionId],
     );
     if (usesByUser[0].c >= Number(p.max_uses_per_user)) {
-      throw new BadRequestException(
-        `You have already claimed this promotion ${usesByUser[0].c} time(s)`,
-      );
+      throw Eligibility.alreadyClaimed(Number(p.max_uses_per_user));
     }
  
     // 7. Global use limit
@@ -350,7 +351,12 @@ export class PromotionEngineService  {
     const claimId = Number(claimResult[0].id);
 
     if (!autoApprove) {
-      // Bonus is NOT granted yet — admin must call approveClaim().
+      // Bonus is NOT granted yet — admin must call approveClaim(). Its own
+      // template: "bonus added" would send the player looking for money that
+      // has not arrived.
+      await this.notifyClaim(qr, 'PROMOTION_PENDING', {
+        claimId, userId, promotion, bonusAmount, rolloverTarget: rolloverTargetPreview,
+      });
       return {
         claimId,
         bonusAmount,
@@ -468,7 +474,47 @@ export class PromotionEngineService  {
         `cashback window not opened for user ${userId} on promotion ${promotion.id}: ${e.message}`,
       );
     }
+
+    await this.notifyClaim(
+      qr,
+      args.adminId ? 'PROMOTION_APPROVED' : 'PROMOTION_CLAIMED',
+      { claimId: args.claimId, userId, promotion, bonusAmount, rolloverTarget },
+    );
     return { turnoverRequirementId: turnoverReqId, rolloverTarget };
+  }
+
+  /**
+   * Tell the player about a claim, in the SAME transaction as the credit: if
+   * the grant rolls back, so does the message.
+   *
+   * The savepoint keeps it harmless the other way round. A failed statement
+   * poisons a Postgres transaction even when the error is caught, so without
+   * it a missing notification table would undo the bonus itself.
+   */
+  private async notifyClaim(
+    qr: QueryRunner,
+    eventKey: 'PROMOTION_CLAIMED' | 'PROMOTION_PENDING' | 'PROMOTION_APPROVED',
+    c: { claimId: number; userId: number; promotion: any; bonusAmount: number; rolloverTarget: number },
+  ): Promise<void> {
+    try {
+      await qr.query('SAVEPOINT promo_notify');
+      await this.notifications.enqueue(qr, {
+        eventKey,
+        userId: c.userId,
+        payload: {
+          title: c.promotion.title,
+          amount: `৳${c.bonusAmount.toLocaleString('en-US')}`,
+          wagering: `৳${c.rolloverTarget.toLocaleString('en-US')}`,
+          promotionId: c.promotion.id,
+          claimId: c.claimId,
+        },
+        idempotencyKey: `promo:${c.claimId}:${eventKey === 'PROMOTION_PENDING' ? 'PENDING' : 'GRANTED'}`,
+      });
+      await qr.query('RELEASE SAVEPOINT promo_notify');
+    } catch (e: any) {
+      await qr.query('ROLLBACK TO SAVEPOINT promo_notify').catch(() => undefined);
+      this.logger.warn(`promo claim ${c.claimId}: notification skipped — ${e?.message}`);
+    }
   }
  
   // ═════════════════════════════════════════════════════════════

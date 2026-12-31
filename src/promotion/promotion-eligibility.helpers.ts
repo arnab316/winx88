@@ -169,6 +169,45 @@ export async function assertVerification(
   );
 }
 
+/**
+ * "7 hours", "45 minutes", "2 days". Rounded UP, so the promotion really is
+ * available when the message says it will be. Hours run to two days, so "just
+ * over a day" never reads as two.
+ */
+export function humaniseWait(ms: number): string {
+  const unit = (n: number, name: string) => `${n} ${name}${n === 1 ? '' : 's'}`;
+  const mins = Math.max(1, Math.ceil(ms / 60_000));
+  if (mins < 60) return unit(mins, 'minute');
+  const hours = Math.ceil(ms / 3_600_000);
+  if (hours < 48) return unit(hours, 'hour');
+  return unit(Math.ceil(ms / 86_400_000), 'day');
+}
+
+/**
+ * A rule that says "not yet", not "something went wrong". `code` lets the
+ * player site show it as a notice instead of an error; `message` stays a plain
+ * string so every caller that reads it keeps working.
+ */
+function notYet(code: string, message: string, retryAt?: Date): ForbiddenException {
+  return new ForbiddenException({
+    statusCode: 403,
+    error: 'Forbidden',
+    message,
+    code,
+    retryAt: retryAt?.toISOString(),
+  });
+}
+
+/** The per-player limit is used up. Shared with the engine's own earlier check. */
+export function alreadyClaimed(maxPerUser: number): ForbiddenException {
+  return notYet(
+    'PROMO_MAX_USES',
+    maxPerUser === 1
+      ? 'You have already claimed this promotion.'
+      : `You have already claimed this promotion ${maxPerUser} times.`,
+  );
+}
+
 // ─── Frequency / cooldown ───────────────────────────────────────
 export async function assertFrequencyAndCooldown(
   qr: QueryRunner,
@@ -188,7 +227,9 @@ export async function assertFrequencyAndCooldown(
 
   const maxPerUser = Number(promotion.max_uses_per_user ?? 1);
   if (promotion.frequency !== 'UNLIMITED' && usage.n >= maxPerUser) {
-    throw new ForbiddenException('You have already used this promotion the maximum number of times');
+    // Runs BEFORE the frequency window: a RECURRING_DAILY promotion left at the
+    // default max_uses_per_user = 1 is really one-time.
+    throw alreadyClaimed(maxPerUser);
   }
 
   // 2. frequency window
@@ -207,8 +248,11 @@ export async function assertFrequencyAndCooldown(
     })();
 
     if (windowMs && diffMs < windowMs) {
-      throw new ForbiddenException(
-        `You can claim this promotion again later (frequency: ${promotion.frequency})`,
+      throw notYet(
+        'PROMO_FREQUENCY',
+        'You have already claimed this promotion. You can claim it again in ' +
+          `${humaniseWait(windowMs - diffMs)}.`,
+        new Date(last.getTime() + windowMs),
       );
     }
   }
@@ -216,9 +260,14 @@ export async function assertFrequencyAndCooldown(
   // 3. cooldown (additional explicit cooldown override)
   if (promotion.cooldown_seconds && usage.last_claimed_at) {
     const cooldownMs = Number(promotion.cooldown_seconds) * 1000;
-    const diff = Date.now() - new Date(usage.last_claimed_at).getTime();
+    const last = new Date(usage.last_claimed_at).getTime();
+    const diff = Date.now() - last;
     if (diff < cooldownMs) {
-      throw new ForbiddenException('Please wait before claiming this promotion again');
+      throw notYet(
+        'PROMO_COOLDOWN',
+        `Please wait ${humaniseWait(cooldownMs - diff)} before claiming this promotion again.`,
+        new Date(last + cooldownMs),
+      );
     }
   }
 }

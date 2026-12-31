@@ -16,6 +16,7 @@ import { CatalogService } from './catalog.service';
  *   GET /admin/catalog                       → { categories, games }
  *   GET /admin/catalog/categories            → provider verticals
  *   GET /admin/catalog/providers?category=   → providers, all integrations
+ *   GET /admin/catalog/provider-activity     → providers with recent bets
  *   GET /admin/catalog/games?search=&source= → games for the exclude list
  *        source = OWN | PALACE | OROPLAY (omit for all)
  */
@@ -42,6 +43,12 @@ export class CatalogController {
   @Get('providers')
   getProviders(@Query('category') category?: string) {
     return this.catalog.getProviders(category);
+  }
+
+  /** Providers that have sent a bet lately; the bonus form warns on the rest. */
+  @Get('provider-activity')
+  getProviderActivity() {
+    return this.catalog.getProviderActivity();
   }
 
   @Get('games')

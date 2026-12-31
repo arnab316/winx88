@@ -21,6 +21,7 @@ import {
 import { WalletService } from './wallet.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { ActiveAccountGuard } from '../common/guards/active-account.guard';
+import { parsePayoutType } from '../payouts/payout-types';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -169,7 +170,7 @@ export class WalletController {
   }
 
   // POST /wallet/withdraw
-  // body: { gatewayId, amount, receiveNumber }
+  // body: { gatewayId, amount, receiveNumber, payoutType? }
   @UseGuards(JwtAuthGuard, ActiveAccountGuard)
   @Post('withdraw')
   requestWithdrawal(@Req() req: any, @Body() body: any) {
@@ -192,6 +193,7 @@ export class WalletController {
       gatewayId,
       amount,
       receiveNumber: body.receiveNumber,
+      payoutType:    parsePayoutType(body.payoutType),
     });
   }
  
@@ -374,7 +376,7 @@ export class WalletController {
     return this.walletService.reopenDeposit(depositId, req.user.sub);
   }
 
-  // GET /wallet/admin/withdrawals?page=1&limit=20&status=PENDING|APPROVED|REJECTED|ALL
+  // GET /wallet/admin/withdrawals?page=1&limit=20&status=PENDING|PROCESSING|APPROVED|REJECTED|ALL
   // status defaults to PENDING (the approval queue).
   // RBAC: withdraw.view to open the list; withdraw.filter to use the search
   // fields — mirrors the deposit search panel.
@@ -399,7 +401,7 @@ export class WalletController {
     @Query('page',  new DefaultValuePipe(1),  ParseIntPipe) page:  number = 1,
     @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number = 20,
   ) {
-    const valid = ['PENDING', 'APPROVED', 'REJECTED', 'ALL'] as const;
+    const valid = ['PENDING', 'PROCESSING', 'APPROVED', 'REJECTED', 'ALL'] as const;
     const normalized = (status ?? 'PENDING').toUpperCase();
     if (!valid.includes(normalized as any)) {
       throw new BadRequestException(

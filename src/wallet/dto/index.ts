@@ -64,6 +64,15 @@ export interface WithdrawalRequestDto {
   gatewayId: number;
   amount: number;
   receiveNumber: string;
+
+  /** The payout gateway the player asked for. Absent = the manual flow. */
+  requestedProvider?: 'FIREPAY';
+  /**
+   * Cash Out or Send Money (mobile wallets only). Missing = CASHOUT, which is
+   * what every withdrawal meant before the player could choose. WHICH gateway
+   * pays it is the admin's decision, never the player's.
+   */
+  payoutType?: 'CASHOUT' | 'SEND_MONEY';
 }
 
 export interface AdminDepositDecideDto {
@@ -85,6 +94,8 @@ export interface AdminWithdrawalDecideDto {
   adminId: number;
   action: 'APPROVE' | 'REJECT';
   rejectionReason?: string;
+  /** APPROVE only: the transaction id of the payment the admin made by hand. */
+  payoutTrxId?: string;
 }
 
 export interface AdminAdjustmentDto {
@@ -122,7 +133,7 @@ export interface DepositListQuery {
 
 // Mirrors DepositListQuery — same admin search panel on the Withdraw page.
 export interface WithdrawalListQuery {
-  status?:     'PENDING' | 'APPROVED' | 'REJECTED' | 'ALL';
+  status?:     'PENDING' | 'PROCESSING' | 'APPROVED' | 'REJECTED' | 'ALL';
   search?:     string;    // matches username, full_name, withdrawal_code, receive_number
   gatewayId?:  number;
   userId?:     number;    // filter to one user's withdrawals

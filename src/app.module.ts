@@ -55,6 +55,8 @@ import { AdminActivityModule } from './admin-activity/admin-activity.module';
 import { GameCategoriesModule } from './game-categories/game-categories.module';
 import { AiSupportModule } from './ai-support/ai-support.module';
 import { GameRailsModule } from './game-rails/game-rails.module';
+import { FirepayModule } from './firepay/firepay.module';
+import { PayoutsModule } from './payouts/payouts.module';
 @Module({
   imports: [
     ServeStaticModule.forRoot({
@@ -128,6 +130,8 @@ import { GameRailsModule } from './game-rails/game-rails.module';
   GameCategoriesModule,
   AiSupportModule,
   GameRailsModule,
+  FirepayModule,
+  PayoutsModule,
   ],
   controllers: [AppController],
   providers: [AppService, OtpCleanupService],
